@@ -1,8 +1,8 @@
 # simple-cache
 
 Caching proxy for crates.io, Go modules, npm, PyPI, and Wolfi and Alpine
-apk repositories: one static Go binary,
-one hostname per registry, TLS from Let's Encrypt via DNS-01 on Cloudflare.
+apk repositories: one static Go binary, one hostname per registry under one
+domain, TLS from Let's Encrypt via DNS-01 on Cloudflare.
 Meant for an internal network; no client auth.
 
 ## Run
@@ -11,15 +11,15 @@ Meant for an internal network; no client auth.
 cat > .env <<'EOF'
 CLOUDFLARE_API_TOKEN=...   # Zone.DNS:Edit
 ACME_EMAIL=admin@example.com
-CRATES_HOST=crates.example.com
-GOPROXY_HOST=goproxy.example.com
-NPM_HOST=npm.example.com
-PYPI_HOST=pypi.example.com
-WOLFI_HOST=wolfi.example.com    # optional
-ALPINE_HOST=alpine.example.com  # optional
+DOMAIN=cache.example.com
 EOF
 docker compose up -d --build
 ```
+
+with DNS for `cache.example.com` and `*.cache.example.com` pointing at the
+host. That serves `crates.`, `go.`, `npm.`, `pypi.`, `wolfi.` and
+`alpine.cache.example.com` on one wildcard certificate, and on
+`cache.example.com` itself how to use each of them (Markdown, as text/plain).
 
 The access log has one line per request with
 `cache=HIT|MISS|EXPIRED|REVALIDATED|STALE|BYPASS`; clients get it as
@@ -35,19 +35,19 @@ cargo, `.cargo/config.toml`:
 replace-with = "mirror"
 
 [registries.mirror]
-index = "sparse+https://crates.example.com/index/"
+index = "sparse+https://crates.cache.example.com/index/"
 ```
 
-Go: `GOPROXY=https://goproxy.example.com`. Keep `GOSUMDB` default; the
+Go: `GOPROXY=https://go.cache.example.com`. Keep `GOSUMDB` default; the
 checksum database is proxied too. Set `GOPRIVATE` for private modules, or
 their paths leak to proxy.golang.org.
 
-npm: `registry=https://npm.example.com/` in `.npmrc`; bun: `registry` under
+npm: `registry=https://npm.cache.example.com/` in `.npmrc`; bun: `registry` under
 `[install]` in `bunfig.toml`. Don't configure a token for this host: requests
 with `Authorization` bypass the cache. bun ignores the registry for
 registry.npmjs.org URLs already in `bun.lock`; rewrite or delete the lock.
 
-PyPI: `PIP_INDEX_URL` / `UV_DEFAULT_INDEX=https://pypi.example.com/simple/`.
+PyPI: `PIP_INDEX_URL` / `UV_DEFAULT_INDEX=https://pypi.cache.example.com/simple/`.
 
 Wolfi serves two repositories: `/chainguard` (apk.cgr.dev/chainguard, which
 `cgr.dev/chainguard/wolfi-base` uses) and `/os` (packages.wolfi.dev/os). The
@@ -55,7 +55,7 @@ image already has the signing keys of both:
 
 ```dockerfile
 FROM cgr.dev/chainguard/wolfi-base
-RUN echo https://wolfi.example.com/chainguard > /etc/apk/repositories \
+RUN echo https://wolfi.cache.example.com/chainguard > /etc/apk/repositories \
  && apk add --no-cache git
 ```
 
@@ -65,7 +65,7 @@ same file names at each release):
 
 ```dockerfile
 FROM alpine:3.22
-RUN sed -i 's|https://dl-cdn.alpinelinux.org|https://alpine.example.com|' /etc/apk/repositories \
+RUN sed -i 's|https://dl-cdn.alpinelinux.org|https://alpine.cache.example.com|' /etc/apk/repositories \
  && apk add --no-cache git
 ```
 
@@ -77,8 +77,8 @@ apko: list the same URLs under `contents.repositories`.
 |---|---|---|
 | `CLOUDFLARE_API_TOKEN` | required for TLS | |
 | `ACME_EMAIL` | | |
-| `CRATES_HOST`, `GOPROXY_HOST`, `NPM_HOST`, `PYPI_HOST` | required | |
-| `WOLFI_HOST`, `ALPINE_HOST` | | unset: that registry is off |
+| `DOMAIN` | | every registry at `<name>.DOMAIN` on one `*.DOMAIN` certificate (host names stay out of CT logs); DOMAIN itself serves the usage page |
+| `CRATES_HOST`, `GOPROXY_HOST`, `NPM_HOST`, `PYPI_HOST`, `WOLFI_HOST`, `ALPINE_HOST` | `crates.DOMAIN`, `go.DOMAIN`, ... | override one registry's name; a name the wildcard doesn't cover gets its own certificate. Without `DOMAIN` the first four are required and the apk two, unset, are off |
 | `CRATES_INDEX_MAX` / `CRATES_FILES_MAX` | `256m` / `3g` | zone caps |
 | `GOPROXY_META_MAX` / `GOPROXY_FILES_MAX` | `128m` / `3g` | files at least `1g` |
 | `NPM_META_MAX` / `NPM_FILES_MAX` | `512m` / `4g` | |

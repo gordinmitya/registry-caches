@@ -82,7 +82,7 @@ func run(httpAddr string) error {
 	if err != nil || maxFills < 1 {
 		errs = append(errs, fmt.Errorf("MAX_FILLS: must be a positive integer"))
 	}
-	names, err := hostEnv()
+	names, domain, err := hostEnv()
 	if err != nil {
 		errs = append(errs, err)
 	}
@@ -114,15 +114,23 @@ func run(httpAddr string) error {
 		return err
 	}
 	hosts := router{cratesHost: crates, goHost: goproxy, npmHost: npm, pypiHost: pypi}
+	regs := []*registry{crates, goproxy, npm, pypi} // in the manual's order
 	if h := names["WOLFI_HOST"]; h != "" {
-		if hosts[h], err = newWolfi(c, public(h), "https://apk.cgr.dev", "https://packages.wolfi.dev", wolfiIndexCap, wolfiFilesCap); err != nil {
+		wolfi, err := newWolfi(c, public(h), "https://apk.cgr.dev", "https://packages.wolfi.dev", wolfiIndexCap, wolfiFilesCap)
+		if err != nil {
 			return err
 		}
+		hosts[h], regs = wolfi, append(regs, wolfi)
 	}
 	if h := names["ALPINE_HOST"]; h != "" {
-		if hosts[h], err = newAlpine(c, public(h), "https://dl-cdn.alpinelinux.org", alpineIndexCap, alpineFilesCap); err != nil {
+		alpine, err := newAlpine(c, public(h), "https://dl-cdn.alpinelinux.org", alpineIndexCap, alpineFilesCap)
+		if err != nil {
 			return err
 		}
+		hosts[h], regs = alpine, append(regs, alpine)
+	}
+	if domain != "" {
+		hosts[domain] = newManual(regs)
 	}
 
 	srv := &http.Server{
@@ -152,15 +160,33 @@ func run(httpAddr string) error {
 	certmagic.DefaultACME.DNS01Solver = &certmagic.DNS01Solver{
 		DNSManager: certmagic.DNSManager{DNSProvider: &cloudflare.Provider{APIToken: token}},
 	}
+	certNames := certNames(hosts.names(), domain)
 	tlsCfg := certmagic.NewDefault()
-	if err := tlsCfg.ManageAsync(context.Background(), hosts.names()); err != nil {
+	if err := tlsCfg.ManageAsync(context.Background(), certNames); err != nil {
 		return err
 	}
 	srv.Addr = ":443"
 	srv.TLSConfig = tlsCfg.TLSConfig()
 	srv.TLSConfig.NextProtos = []string{"h2", "http/1.1"}
-	slog.Info("serving HTTPS", "addr", srv.Addr, "hosts", hosts.names())
+	slog.Info("serving HTTPS", "addr", srv.Addr, "hosts", hosts.names(), "certs", certNames)
 	return serve(srv, func() error { return srv.ListenAndServeTLS("", "") })
+}
+
+// certNames is what certmagic manages: with DOMAIN the one name *.DOMAIN
+// (one certificate, and the hosts stay out of Certificate Transparency
+// logs), plus any host a wildcard can't cover: DOMAIN itself (the manual),
+// other domains, deeper names. Without it, every host.
+func certNames(hosts []string, domain string) []string {
+	if domain == "" {
+		return hosts
+	}
+	names := []string{"*." + domain}
+	for _, h := range hosts {
+		if label, ok := strings.CutSuffix(h, "."+domain); !ok || label == "" || strings.Contains(label, ".") {
+			names = append(names, h)
+		}
+	}
+	return names
 }
 
 // serve runs listen until SIGTERM/SIGINT, then lets requests in flight finish
@@ -188,29 +214,46 @@ func serve(srv *http.Server, listen func() error) error {
 
 const shutdownGrace = 100 * time.Second
 
-// hostEnv reads the *_HOST variables, by variable, normalised as the router
-// compares them. Two registries on one name would leave one unreachable.
-// The optional ones, when unset, leave their registry off.
-func hostEnv() (map[string]string, error) {
+// hostVars are the registries' host variables and, with DOMAIN set, the
+// name each gets under it unless the variable overrides it.
+var hostVars = []struct{ key, sub string }{
+	{"CRATES_HOST", "crates"}, {"GOPROXY_HOST", "go"}, {"NPM_HOST", "npm"},
+	{"PYPI_HOST", "pypi"}, {"WOLFI_HOST", "wolfi"}, {"ALPINE_HOST", "alpine"},
+}
+
+// hostEnv reads DOMAIN and the *_HOST variables, by variable, normalised as
+// the router compares them. With DOMAIN every registry is on, at
+// <sub>.DOMAIN unless its variable says otherwise, and DOMAIN itself is the
+// manual. Without it the first four
+// are required and WOLFI_HOST/ALPINE_HOST, unset, leave their registry off.
+// Two registries on one name would leave one unreachable.
+func hostEnv() (map[string]string, string, error) {
+	norm := func(h string) string { return strings.TrimSuffix(strings.ToLower(h), ".") }
+	domain := strings.TrimPrefix(norm(os.Getenv("DOMAIN")), "*.")
 	var errs []error
 	names := map[string]string{}
 	seen := map[string]string{} // host → variable
-	optional := map[string]bool{"WOLFI_HOST": true, "ALPINE_HOST": true}
-	for _, key := range []string{"CRATES_HOST", "GOPROXY_HOST", "NPM_HOST", "PYPI_HOST", "WOLFI_HOST", "ALPINE_HOST"} {
-		h := strings.TrimSuffix(strings.ToLower(os.Getenv(key)), ".")
+	if domain != "" {
+		seen[domain] = "DOMAIN" // the manual's
+	}
+	for _, v := range hostVars {
+		h := norm(os.Getenv(v.key))
+		if h == "" && domain != "" {
+			h = v.sub + "." + domain
+		}
 		if h == "" {
-			if !optional[key] {
-				errs = append(errs, fmt.Errorf("%s is required", key))
+			if v.key != "WOLFI_HOST" && v.key != "ALPINE_HOST" {
+				errs = append(errs, fmt.Errorf("%s is required (or set DOMAIN)", v.key))
 			}
 			continue
 		}
 		if prev, ok := seen[h]; ok {
-			errs = append(errs, fmt.Errorf("%s and %s are both %q", prev, key, h))
+			errs = append(errs, fmt.Errorf("%s and %s are both %q", prev, v.key, h))
 		}
-		seen[h] = key
-		names[key] = h
+		seen[h] = v.key
+		names[v.key] = h
 	}
-	return names, errors.Join(errs...)
+	return names, domain, errors.Join(errs...)
 }
 
 func env(k, def string) string {
