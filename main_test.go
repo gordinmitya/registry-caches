@@ -8,10 +8,10 @@ import (
 	"time"
 )
 
-// Every *_HOST is required, and two registries on one host name (after the router's normalisation) would
+// Every *_HOST but WOLFI_HOST and ALPINE_HOST is required, and two registries on one host name (after the router's normalisation) would
 // leave one unreachable: refused, naming the variables.
 func TestHostEnvDuplicates(t *testing.T) {
-	for _, k := range []string{"CRATES_HOST", "GOPROXY_HOST", "NPM_HOST", "PYPI_HOST"} {
+	for _, k := range []string{"CRATES_HOST", "GOPROXY_HOST", "NPM_HOST", "PYPI_HOST", "WOLFI_HOST", "ALPINE_HOST"} {
 		t.Setenv(k, "")
 	}
 	if _, err := hostEnv(); err == nil || !strings.Contains(err.Error(), "PYPI_HOST is required") {
@@ -31,6 +31,14 @@ func TestHostEnvDuplicates(t *testing.T) {
 	names, err := hostEnv()
 	if err != nil || names["NPM_HOST"] != "registry.example" {
 		t.Fatalf("%v %v", names, err)
+	}
+	// WOLFI_HOST and ALPINE_HOST are optional, but no exception to uniqueness.
+	if _, ok := names["WOLFI_HOST"]; ok {
+		t.Fatalf("unset WOLFI_HOST: %v", names)
+	}
+	t.Setenv("ALPINE_HOST", "pypi.example.com")
+	if _, err := hostEnv(); err == nil || !strings.Contains(err.Error(), "ALPINE_HOST") {
+		t.Fatalf("ALPINE_HOST duplicate: %v", err)
 	}
 }
 

@@ -88,7 +88,13 @@ type rule struct {
 	negTTL   time.Duration       // 404/410; 0 = not cached
 	rewrite  func([]byte) []byte // applied to metadata bodies before storing
 	compress []string            // Content-Type prefixes we may gzip
-	follow   string              // host whose redirects we fetch ourselves (see do)
+	// follow is the host whose redirects we fetch ourselves (see do); a
+	// leading dot allows any subdomain of what follows it.
+	follow string
+	// fixedTTL: metadata keeps ttl whatever upstream's Cache-Control says
+	// (packages.wolfi.dev sends no-store on an index that is a few minutes
+	// stale at worst).
+	fixedTTL bool
 	// location rewrites the Location of redirects passed to clients, so an
 	// absolute upstream URL brings the follow-up back to us.
 	location func(string) string
@@ -739,6 +745,14 @@ func wantsRefresh(r *http.Request) bool {
 	return false
 }
 
+// freshFor is how long a metadata response from upstream stays fresh here.
+func (rt *rule) freshFor(h http.Header) time.Duration {
+	if rt.fixedTTL {
+		return rt.ttl
+	}
+	return freshFor(h, rt.ttl)
+}
+
 // freshFor is how long upstream lets metadata be reused: s-maxage or max-age
 // less Age, so our copy is never older than upstream allows. def when it
 // says nothing; capped at an hour against a misconfigured origin.
@@ -889,7 +903,7 @@ func (c *Cache) fill(w http.ResponseWriter, r *http.Request, rt *rule, up, accep
 			return
 		}
 		nm := *m
-		nm.URL, nm.Expires = up, time.Now().Add(freshFor(resp.Header, rt.ttl))
+		nm.URL, nm.Expires = up, time.Now().Add(rt.freshFor(resp.Header))
 		if v := resp.Header.Get("ETag"); v != "" {
 			nm.ETag = v
 		}
@@ -903,7 +917,7 @@ func (c *Cache) fill(w http.ResponseWriter, r *http.Request, rt *rule, up, accep
 	case st == http.StatusOK && rt.zone.meta, (st == http.StatusNotFound || st == http.StatusGone) && rt.negTTL > 0:
 		limit, ttl := int64(maxSmall), rt.negTTL
 		if st == http.StatusOK {
-			limit, ttl = maxBuffer, freshFor(resp.Header, rt.ttl)
+			limit, ttl = maxBuffer, rt.freshFor(resp.Header)
 			if !acquire(ctx, c.bufSem) {
 				fail(http.StatusServiceUnavailable, "too many upstream fetches", errors.New("buffer limit"))
 				return
@@ -1441,7 +1455,7 @@ func (c *Cache) do(req *http.Request, rt *rule) (*http.Response, error) {
 	// stays out of errors and logs.
 	loc, err := url.Parse(resp.Header.Get("Location"))
 	if err != nil || loc.Scheme != "https" || loc.User != nil ||
-		loc.Hostname() != rt.follow || (loc.Port() != "" && loc.Port() != "443") {
+		!followable(loc.Hostname(), rt.follow) || (loc.Port() != "" && loc.Port() != "443") {
 		to := ""
 		if err == nil {
 			to = loc.Scheme + "://" + loc.Host
@@ -1469,6 +1483,15 @@ func (c *Cache) do(req *http.Request, rt *rule) (*http.Response, error) {
 		return nil, fmt.Errorf("upstream redirected twice (%d from %s)", resp.StatusCode, loc.Host)
 	}
 	return resp, err
+}
+
+// followable: host is follow, or with follow ".x.y" a subdomain of x.y.
+func followable(host, follow string) bool {
+	host = strings.ToLower(host)
+	if strings.HasPrefix(follow, ".") {
+		return len(host) > len(follow) && strings.HasSuffix(host, follow)
+	}
+	return host == follow
 }
 
 func isRedirect(st int) bool {

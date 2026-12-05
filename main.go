@@ -1,5 +1,5 @@
 // Command simple-cache is a caching proxy for package registries (crates.io,
-// the Go module proxy, npm and PyPI), one hostname per registry, TLS via
+// the Go module proxy, npm, PyPI, and the apk repositories of Wolfi and Alpine), one hostname per registry, TLS via
 // ACME DNS-01 on Cloudflare.
 package main
 
@@ -76,6 +76,8 @@ func run(httpAddr string) error {
 	goMetaCap, goFilesCap := size("GOPROXY_META_MAX", "128m"), size("GOPROXY_FILES_MAX", "3g")
 	npmMetaCap, npmFilesCap := size("NPM_META_MAX", "512m"), size("NPM_FILES_MAX", "4g")
 	pypiIndexCap, pypiFilesCap := size("PYPI_INDEX_MAX", "512m"), size("PYPI_FILES_MAX", "12g")
+	wolfiIndexCap, wolfiFilesCap := size("WOLFI_INDEX_MAX", "256m"), size("WOLFI_FILES_MAX", "8g")
+	alpineIndexCap, alpineFilesCap := size("ALPINE_INDEX_MAX", "64m"), size("ALPINE_FILES_MAX", "4g")
 	maxFills, err := strconv.Atoi(env("MAX_FILLS", "64"))
 	if err != nil || maxFills < 1 {
 		errs = append(errs, fmt.Errorf("MAX_FILLS: must be a positive integer"))
@@ -112,6 +114,16 @@ func run(httpAddr string) error {
 		return err
 	}
 	hosts := router{cratesHost: crates, goHost: goproxy, npmHost: npm, pypiHost: pypi}
+	if h := names["WOLFI_HOST"]; h != "" {
+		if hosts[h], err = newWolfi(c, public(h), "https://apk.cgr.dev", "https://packages.wolfi.dev", wolfiIndexCap, wolfiFilesCap); err != nil {
+			return err
+		}
+	}
+	if h := names["ALPINE_HOST"]; h != "" {
+		if hosts[h], err = newAlpine(c, public(h), "https://dl-cdn.alpinelinux.org", alpineIndexCap, alpineFilesCap); err != nil {
+			return err
+		}
+	}
 
 	srv := &http.Server{
 		Handler:           hosts,
@@ -178,14 +190,18 @@ const shutdownGrace = 100 * time.Second
 
 // hostEnv reads the *_HOST variables, by variable, normalised as the router
 // compares them. Two registries on one name would leave one unreachable.
+// The optional ones, when unset, leave their registry off.
 func hostEnv() (map[string]string, error) {
 	var errs []error
 	names := map[string]string{}
 	seen := map[string]string{} // host → variable
-	for _, key := range []string{"CRATES_HOST", "GOPROXY_HOST", "NPM_HOST", "PYPI_HOST"} {
+	optional := map[string]bool{"WOLFI_HOST": true, "ALPINE_HOST": true}
+	for _, key := range []string{"CRATES_HOST", "GOPROXY_HOST", "NPM_HOST", "PYPI_HOST", "WOLFI_HOST", "ALPINE_HOST"} {
 		h := strings.TrimSuffix(strings.ToLower(os.Getenv(key)), ".")
 		if h == "" {
-			errs = append(errs, fmt.Errorf("%s is required", key))
+			if !optional[key] {
+				errs = append(errs, fmt.Errorf("%s is required", key))
+			}
 			continue
 		}
 		if prev, ok := seen[h]; ok {

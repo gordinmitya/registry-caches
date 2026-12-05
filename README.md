@@ -1,6 +1,7 @@
 # simple-cache
 
-Caching proxy for crates.io, Go modules, npm and PyPI: one static Go binary,
+Caching proxy for crates.io, Go modules, npm, PyPI, and Wolfi and Alpine
+apk repositories: one static Go binary,
 one hostname per registry, TLS from Let's Encrypt via DNS-01 on Cloudflare.
 Meant for an internal network; no client auth.
 
@@ -14,6 +15,8 @@ CRATES_HOST=crates.example.com
 GOPROXY_HOST=goproxy.example.com
 NPM_HOST=npm.example.com
 PYPI_HOST=pypi.example.com
+WOLFI_HOST=wolfi.example.com    # optional
+ALPINE_HOST=alpine.example.com  # optional
 EOF
 docker compose up -d --build
 ```
@@ -46,6 +49,28 @@ registry.npmjs.org URLs already in `bun.lock`; rewrite or delete the lock.
 
 PyPI: `PIP_INDEX_URL` / `UV_DEFAULT_INDEX=https://pypi.example.com/simple/`.
 
+Wolfi serves two repositories: `/chainguard` (apk.cgr.dev/chainguard, which
+`cgr.dev/chainguard/wolfi-base` uses) and `/os` (packages.wolfi.dev/os). The
+image already has the signing keys of both:
+
+```dockerfile
+FROM cgr.dev/chainguard/wolfi-base
+RUN echo https://wolfi.example.com/chainguard > /etc/apk/repositories \
+ && apk add --no-cache git
+```
+
+Alpine, for images that name their release (`v3.22`; packages under
+`latest-stable` are relayed uncached, since that tree changes builds under the
+same file names at each release):
+
+```dockerfile
+FROM alpine:3.22
+RUN sed -i 's|https://dl-cdn.alpinelinux.org|https://alpine.example.com|' /etc/apk/repositories \
+ && apk add --no-cache git
+```
+
+apko: list the same URLs under `contents.repositories`.
+
 ## Environment
 
 | Variable | Default | |
@@ -53,10 +78,13 @@ PyPI: `PIP_INDEX_URL` / `UV_DEFAULT_INDEX=https://pypi.example.com/simple/`.
 | `CLOUDFLARE_API_TOKEN` | required for TLS | |
 | `ACME_EMAIL` | | |
 | `CRATES_HOST`, `GOPROXY_HOST`, `NPM_HOST`, `PYPI_HOST` | required | |
+| `WOLFI_HOST`, `ALPINE_HOST` | | unset: that registry is off |
 | `CRATES_INDEX_MAX` / `CRATES_FILES_MAX` | `256m` / `3g` | zone caps |
 | `GOPROXY_META_MAX` / `GOPROXY_FILES_MAX` | `128m` / `3g` | files at least `1g` |
 | `NPM_META_MAX` / `NPM_FILES_MAX` | `512m` / `4g` | |
 | `PYPI_INDEX_MAX` / `PYPI_FILES_MAX` | `512m` / `12g` | |
+| `WOLFI_INDEX_MAX` / `WOLFI_FILES_MAX` | `256m` / `8g` | |
+| `ALPINE_INDEX_MAX` / `ALPINE_FILES_MAX` | `64m` / `4g` | |
 | `CACHE_MIN_FREE` | `3g` | free disk kept; oldest entries go first |
 | `MAX_FILLS` | `64` | concurrent upstream requests; more wait 10s, then 503 |
 | `CACHE_DIR` | `/cache` | |
@@ -67,11 +95,12 @@ An object may take at most half its zone; bigger ones are proxied uncached.
 
 ## How it caches
 
-- Files (crates, module zips, tarballs, wheels) are immutable: kept a year,
+- Files (crates, module zips, tarballs, wheels, .apk) are immutable: kept a year,
   streamed to the client while being stored, published only when complete.
 - Metadata (index files, packuments, simple pages) is fetched whole, kept
   for the upstream's `max-age` minus `Age` (5–10 minutes when it sends
-  none, at most an hour), then revalidated. 404s are cached for a minute.
+  none, at most an hour), then revalidated. APKINDEX files are kept 5
+  minutes whatever upstream says (packages.wolfi.dev sends `no-store`). 404s are cached for a minute.
 - A request for a key that is already being fetched gets the stale copy if
   there is one, otherwise it is relayed uncached. There is no coalescing.
 - Upstream 429/5xx or network errors serve the stale copy. After a network
@@ -80,6 +109,9 @@ An object may take at most half its zone; bigger ones are proxied uncached.
   come from the cache.
 - Responses carry `Cache-Control` (files immutable, metadata its remaining
   TTL), strong ETags, and gzip for text when the client accepts it.
+- Redirects to signed storage URLs (proxy.golang.org's big zips,
+  apk.cgr.dev's packages on Cloudflare R2) are followed here and the file
+  cached under the original path.
 - URLs in metadata are rewritten to point here; file bytes are never touched,
   so client hash checks hold. PyPI pages are served as JSON or as HTML (pip
   < 22.2), by `Accept`.
