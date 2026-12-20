@@ -1,7 +1,7 @@
 # simple-cache
 
-Caching proxy for crates.io, Go modules, npm, PyPI, and Wolfi and Alpine
-apk repositories: one static Go binary, one hostname per registry under one
+Caching proxy for crates.io, Go modules, npm, PyPI, Wolfi and Alpine apk
+repositories, and rustup's static.rust-lang.org: one static Go binary, one hostname per registry under one
 domain, TLS from Let's Encrypt via DNS-01 on Cloudflare.
 Meant for an internal network; no client auth.
 
@@ -17,8 +17,8 @@ docker compose up -d --build
 ```
 
 with DNS for `cache.example.com` and `*.cache.example.com` pointing at the
-host. That serves `crates.`, `go.`, `npm.`, `pypi.`, `wolfi.` and
-`alpine.cache.example.com` on one wildcard certificate, and on
+host. That serves `crates.`, `go.`, `npm.`, `pypi.`, `wolfi.`, `alpine.` and
+`rustup.cache.example.com` on one wildcard certificate, and on
 `cache.example.com` itself how to use each of them (Markdown, as text/plain).
 
 The access log has one line per request with
@@ -71,6 +71,23 @@ RUN sed -i 's|https://dl-cdn.alpinelinux.org|https://alpine.cache.example.com|' 
 
 apko: list the same URLs under `contents.repositories`.
 
+rustup (`rustup component add`, `rustup toolchain install`, `rustup update`):
+
+```sh
+export RUSTUP_DIST_SERVER=https://rustup.cache.example.com
+export RUSTUP_UPDATE_ROOT=https://rustup.cache.example.com/rustup   # rustup's own updates
+```
+
+rustup points the package URLs in a channel manifest at `RUSTUP_DIST_SERVER`
+itself. Packages under `/dist/<date>/` are cached for a year, channel manifests
+as metadata. A manifest's `.sha256` is not fetched from upstream: it is
+computed from the manifest this cache serves, so the two can't expire apart
+(rustup refuses a manifest whose hash doesn't match). They can still disagree
+if a new release lands between a client's two requests: rustup fails once,
+and a retry works. Anything else (rustup-init.sh's
+`/rustup/dist/<target>/rustup-init`, undated tarballs) changes in place, so it
+is relayed uncached.
+
 ## Environment
 
 | Variable | Default | |
@@ -78,13 +95,14 @@ apko: list the same URLs under `contents.repositories`.
 | `CLOUDFLARE_API_TOKEN` | required for TLS | |
 | `ACME_EMAIL` | | |
 | `DOMAIN` | | every registry at `<name>.DOMAIN` on one `*.DOMAIN` certificate (host names stay out of CT logs); DOMAIN itself serves the usage page |
-| `CRATES_HOST`, `GOPROXY_HOST`, `NPM_HOST`, `PYPI_HOST`, `WOLFI_HOST`, `ALPINE_HOST` | `crates.DOMAIN`, `go.DOMAIN`, ... | override one registry's name; a name the wildcard doesn't cover gets its own certificate. Without `DOMAIN` the first four are required and the apk two, unset, are off |
+| `CRATES_HOST`, `GOPROXY_HOST`, `NPM_HOST`, `PYPI_HOST`, `WOLFI_HOST`, `ALPINE_HOST`, `RUSTUP_HOST` | `crates.DOMAIN`, `go.DOMAIN`, ... | override one registry's name; a name the wildcard doesn't cover gets its own certificate. Without `DOMAIN` the first four are required and the others, unset, are off |
 | `CRATES_INDEX_MAX` / `CRATES_FILES_MAX` | `256m` / `3g` | zone caps |
 | `GOPROXY_META_MAX` / `GOPROXY_FILES_MAX` | `128m` / `3g` | files at least `1g` |
 | `NPM_META_MAX` / `NPM_FILES_MAX` | `512m` / `4g` | |
 | `PYPI_INDEX_MAX` / `PYPI_FILES_MAX` | `512m` / `12g` | |
 | `WOLFI_INDEX_MAX` / `WOLFI_FILES_MAX` | `256m` / `8g` | |
 | `ALPINE_INDEX_MAX` / `ALPINE_FILES_MAX` | `64m` / `4g` | |
+| `RUSTUP_META_MAX` / `RUSTUP_FILES_MAX` | `64m` / `8g` | |
 | `CACHE_MIN_FREE` | `3g` | free disk kept; oldest entries go first |
 | `MAX_FILLS` | `64` | concurrent upstream requests; more wait 10s, then 503 |
 | `CACHE_DIR` | `/cache` | |
@@ -95,12 +113,14 @@ An object may take at most half its zone; bigger ones are proxied uncached.
 
 ## How it caches
 
-- Files (crates, module zips, tarballs, wheels, .apk) are immutable: kept a year,
+- Files (crates, module zips, tarballs, wheels, .apk, Rust components) are immutable: kept a year,
   streamed to the client while being stored, published only when complete.
 - Metadata (index files, packuments, simple pages) is fetched whole, kept
   for the upstream's `max-age` minus `Age` (5–10 minutes when it sends
   none, at most an hour), then revalidated. APKINDEX files are kept 5
-  minutes whatever upstream says (packages.wolfi.dev sends `no-store`). 404s are cached for a minute.
+  minutes whatever upstream says (packages.wolfi.dev sends `no-store`). Rust
+  channel manifests are kept 10 minutes (static.rust-lang.org sends no
+  `max-age`). 404s are cached for a minute.
 - A request for a key that is already being fetched gets the stale copy if
   there is one, otherwise it is relayed uncached. There is no coalescing.
 - Upstream 429/5xx or network errors serve the stale copy. After a network

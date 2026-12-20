@@ -1,5 +1,6 @@
 // Command simple-cache is a caching proxy for package registries (crates.io,
-// the Go module proxy, npm, PyPI, and the apk repositories of Wolfi and Alpine), one hostname per registry, TLS via
+// the Go module proxy, npm, PyPI, the apk repositories of Wolfi and Alpine, and rustup's
+// static.rust-lang.org), one hostname per registry, TLS via
 // ACME DNS-01 on Cloudflare.
 package main
 
@@ -78,6 +79,7 @@ func run(httpAddr string) error {
 	pypiIndexCap, pypiFilesCap := size("PYPI_INDEX_MAX", "512m"), size("PYPI_FILES_MAX", "12g")
 	wolfiIndexCap, wolfiFilesCap := size("WOLFI_INDEX_MAX", "256m"), size("WOLFI_FILES_MAX", "8g")
 	alpineIndexCap, alpineFilesCap := size("ALPINE_INDEX_MAX", "64m"), size("ALPINE_FILES_MAX", "4g")
+	rustupMetaCap, rustupFilesCap := size("RUSTUP_META_MAX", "64m"), size("RUSTUP_FILES_MAX", "8g")
 	maxFills, err := strconv.Atoi(env("MAX_FILLS", "64"))
 	if err != nil || maxFills < 1 {
 		errs = append(errs, fmt.Errorf("MAX_FILLS: must be a positive integer"))
@@ -128,6 +130,13 @@ func run(httpAddr string) error {
 			return err
 		}
 		hosts[h], regs = alpine, append(regs, alpine)
+	}
+	if h := names["RUSTUP_HOST"]; h != "" {
+		rustup, err := newRustup(c, public(h), "https://static.rust-lang.org", rustupMetaCap, rustupFilesCap)
+		if err != nil {
+			return err
+		}
+		hosts[h], regs = rustup, append(regs, rustup)
 	}
 	if domain != "" {
 		hosts[domain] = newManual(regs)
@@ -216,16 +225,21 @@ const shutdownGrace = 100 * time.Second
 
 // hostVars are the registries' host variables and, with DOMAIN set, the
 // name each gets under it unless the variable overrides it.
-var hostVars = []struct{ key, sub string }{
-	{"CRATES_HOST", "crates"}, {"GOPROXY_HOST", "go"}, {"NPM_HOST", "npm"},
-	{"PYPI_HOST", "pypi"}, {"WOLFI_HOST", "wolfi"}, {"ALPINE_HOST", "alpine"},
+// Without DOMAIN an optional one, unset, leaves its registry off.
+var hostVars = []struct {
+	key, sub string
+	optional bool
+}{
+	{"CRATES_HOST", "crates", false}, {"GOPROXY_HOST", "go", false}, {"NPM_HOST", "npm", false},
+	{"PYPI_HOST", "pypi", false}, {"WOLFI_HOST", "wolfi", true}, {"ALPINE_HOST", "alpine", true},
+	{"RUSTUP_HOST", "rustup", true},
 }
 
 // hostEnv reads DOMAIN and the *_HOST variables, by variable, normalised as
 // the router compares them. With DOMAIN every registry is on, at
 // <sub>.DOMAIN unless its variable says otherwise, and DOMAIN itself is the
 // manual. Without it the first four
-// are required and WOLFI_HOST/ALPINE_HOST, unset, leave their registry off.
+// are required and the optional ones, unset, leave their registry off.
 // Two registries on one name would leave one unreachable.
 func hostEnv() (map[string]string, string, error) {
 	norm := func(h string) string { return strings.TrimSuffix(strings.ToLower(h), ".") }
@@ -242,7 +256,7 @@ func hostEnv() (map[string]string, string, error) {
 			h = v.sub + "." + domain
 		}
 		if h == "" {
-			if v.key != "WOLFI_HOST" && v.key != "ALPINE_HOST" {
+			if !v.optional {
 				errs = append(errs, fmt.Errorf("%s is required (or set DOMAIN)", v.key))
 			}
 			continue

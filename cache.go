@@ -110,6 +110,10 @@ type rule struct {
 	// refused unless passed: upstream ignores what it doesn't know, so
 	// ?x=1, ?x=2... would each fill and store a copy of the same page.
 	query bool
+	// serve answers in place of the cache, once the registry's checks
+	// passed (GET or HEAD, no query, no body): rustup's manifest checksums,
+	// made from the manifest we serve, and its uncached relay.
+	serve func(w http.ResponseWriter, r *http.Request)
 }
 
 func exact(s string) func(string) bool { return func(p string) bool { return p == s } }
@@ -177,6 +181,10 @@ func (reg *registry) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodGet && r.Method != http.MethodHead {
 		w.Header().Set("Allow", "GET, HEAD")
 		refuse(w, r, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	if rt.serve != nil {
+		rt.serve(w, r)
 		return
 	}
 	// Answers made here are cheap to make again and may change with our
